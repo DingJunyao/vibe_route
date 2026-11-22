@@ -536,3 +536,12 @@
   - 录屏任务页：PC 表格新增展开行（缩略图 + 录制位置帧/点/轨迹进度 + 已用/预计剩余），移动端卡片内联同样信息；缩略图按轮询计数穿透缓存
 - **已知边界**：流式模式（Leaflet 长导出）暂无缩略图与帧号；.thumb.jpg 文件不参与保留期清理（单文件约 20KB，量级可忽略）
 - **2026-11-16 修复两处可用性问题**：① 轮询每 3s 整体替换 tasks 数组导致展开行自动闭合——el-table 改受控展开（row-key=task_id + expand-row-keys）；② 缩略图 img 标签无法携带 Bearer 头恒 401——download-token 端点放宽到 processing 任务签发、缩略图端点支持 download_token 查询参数鉴权（与下载端点同构），前端为录制中任务换取令牌后拼进 URL
+
+## 2026-11-23
+
+### 12 小时长导出报废修复（单帧截图超时容忍）
+- **现象**：任务 b15cad8e（11-21 19:03 起）录制 12 小时至进度 21% 失败，error=导出失败；容器日志真实异常为 `Page.screenshot: Timeout 60000ms exceeded`——某帧整页截图超过 60 秒，异常直接终止任务，12 小时产出全丢
+- **根因**：上一轮只给 seek 加了有界等待与复用策略，截图超时仍会抛异常终止任务；且 rotation/点序号两处 page.evaluate 无超时（页面挂死时会无限挂起，即此前 13% 卡死的同类隐患）
+- **修复**（backend/app/utils/playwright_export.py）
+  - 帧截图超时与 seek 同策略：PlaywrightTimeoutError 时复用上一帧继续，连续 5 次仍超时才判定页面挂死并中止（首帧无可复用帧除外）
+  - exportMapRotation / exportPointIndex 读取加 30s 有界等待：超时分别按无旋转/跳过处理，消除残余无限挂起点

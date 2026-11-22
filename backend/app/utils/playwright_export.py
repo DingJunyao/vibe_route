@@ -16,6 +16,7 @@ from urllib.parse import urlencode, urlparse
 
 from PIL import Image
 from playwright.async_api import async_playwright
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from ..core.config import settings
 from ..schemas.animation import AnimationExportRequest
@@ -365,6 +366,7 @@ async def _capture_frame_mode(
         frame_deadline = time.time() + frame_count * 8.0 + 120
         last_jpeg: Optional[bytes] = None
         consecutive_seek_timeouts = 0
+        consecutive_shot_timeouts = 0
         recording_started = time.monotonic()
         thumb_path = (runtime_state or {}).get('thumbnail_path')
         thumb_interval_frames = max(1, frame_count // 20)  # 每 ~5% 帧更新一次缩略图
@@ -394,16 +396,36 @@ async def _capture_frame_mode(
             if skipped and last_jpeg is not None:
                 jpeg = last_jpeg
             else:
-                jpeg = await page.screenshot(type='jpeg', quality=FRAME_JPEG_QUALITY, timeout=60000)
-                # 高德 JSAPI 降级 DomRender（headless）时 track-up 旋转无效：页面按
-                # 正北渲染并把当前朝向写入 exportMapRotation——后端在此逐帧旋转画面
-                #（正北帧方位角 b → 画面逆时针旋转 b 度后轨迹指向画面上方）
-                rotation_deg = await page.evaluate(
-                    "() => parseInt(document.body?.dataset?.exportMapRotation || '0', 10) || 0"
-                )
-                if rotation_deg:
-                    jpeg = _rotate_frame_jpeg(jpeg, rotation_deg)
-                last_jpeg = jpeg
+                # 截图超时与 seek 同策略：复用上一帧继续，单次卡顿不终止长任务
+                #（b15cad8e 任务曾因单次 60s 截图超时报废 12 小时录制）；连续 5 次
+                # 仍超时才判定页面挂死并中止，避免产出长时间重复画面
+                reused = False
+                try:
+                    jpeg = await page.screenshot(type='jpeg', quality=FRAME_JPEG_QUALITY, timeout=60000)
+                    consecutive_shot_timeouts = 0
+                except PlaywrightTimeoutError:
+                    consecutive_shot_timeouts += 1
+                    if last_jpeg is None or consecutive_shot_timeouts >= 5:
+                        raise RuntimeError("帧截图连续超时（页面疑似挂死），已中止避免产出重复画面")
+                    reused = True
+                if not reused:
+                    # 高德 JSAPI 降级 DomRender（headless）时 track-up 旋转无效：页面按
+                    # 正北渲染并把当前朝向写入 exportMapRotation——后端在此逐帧旋转画面
+                    #（正北帧方位角 b → 画面逆时针旋转 b 度后轨迹指向画面上方）
+                    try:
+                        rotation_deg = await asyncio.wait_for(
+                            page.evaluate(
+                                "() => parseInt(document.body?.dataset?.exportMapRotation || '0', 10) || 0"
+                            ),
+                            timeout=30,
+                        )
+                    except asyncio.TimeoutError:
+                        rotation_deg = 0  # 读取卡顿按无旋转处理，下一帧重试
+                    if rotation_deg:
+                        jpeg = _rotate_frame_jpeg(jpeg, rotation_deg)
+                    last_jpeg = jpeg
+                else:
+                    jpeg = last_jpeg
 
             # 录制实时状态：位置/帧号/轨迹时间/已用/预计剩余（任务页轮询展示）；
             # 点序号每 10 帧读一次页面 dataset；缩略图按帧数+时间双节流落盘
@@ -421,9 +443,12 @@ async def _capture_frame_mode(
                 })
                 if i % 10 == 0:
                     try:
-                        pt = await page.evaluate(
-                            "() => ({ i: parseInt(document.body?.dataset?.exportPointIndex || '-1', 10),"
-                            " n: parseInt(document.body?.dataset?.exportTotalPoints || '0', 10) })"
+                        pt = await asyncio.wait_for(
+                            page.evaluate(
+                                "() => ({ i: parseInt(document.body?.dataset?.exportPointIndex || '-1', 10),"
+                                " n: parseInt(document.body?.dataset?.exportTotalPoints || '0', 10) })"
+                            ),
+                            timeout=30,
                         )
                         if pt and pt.get('n', 0) > 0:
                             runtime_state['point_index'] = pt.get('i') if pt.get('i', -1) >= 0 else None
