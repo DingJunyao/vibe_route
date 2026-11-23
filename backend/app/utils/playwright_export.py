@@ -30,6 +30,9 @@ RESOLUTION_DIMENSIONS = {
 
 # 导出参数
 EXPORT_FPS = 30                 # 逐帧模式的输出帧率
+# 页面更换周期（秒）：headless + SwiftShader 下渲染进程长时间高频 seek/截图会逐渐
+# 劣化直至挂死（11-21/11-22 两次长导出失败根因，分别 12h/6h15m），定期换新页面
+PAGE_REOPEN_INTERVAL_S = 45 * 60
 FRAME_JPEG_QUALITY = 92         # 逐帧截图 JPEG 质量
 SCREENCAST_JPEG_QUALITY = 90    # 流式录制 CDP screencast JPEG 质量
 FRAME_MODE_MAX_FRAMES = 900     # Leaflet 引擎逐帧模式帧数上限（约 30s @30fps），更长输出走流式录制（SDK 引擎不受此限，一律逐帧防 POI 退化）
@@ -321,6 +324,7 @@ async def _capture_frame_mode(
     progress_callback: Callable[[float], None],
     cancel_check: Optional[Callable[[], bool]] = None,
     runtime_state: Optional[dict] = None,
+    reopen_page: Optional[Callable] = None,
 ) -> None:
     """
     逐帧截图：每帧 seek → waitForIdle（moveend → 双 rAF → 画布收敛）→ 截图，
@@ -368,6 +372,38 @@ async def _capture_frame_mode(
         consecutive_seek_timeouts = 0
         consecutive_shot_timeouts = 0
         recording_started = time.monotonic()
+        frames_since_reopen = 0
+        last_reopen_mono = time.monotonic()
+
+        async def _maybe_reopen_page(force: bool) -> None:
+            """更换渲染页面（全新浏览器实例）：渲染进程长时间高频 seek/截图会逐渐
+            劣化直至挂死——定期更换把劣化窗口限制在 reopen 间隔内；页面挂死时
+            seek/截图守卫也会触发紧急更换（节流），录制不再因渲染劣化报废。"""
+            nonlocal page, last_jpeg, frames_since_reopen, last_reopen_mono
+            nonlocal consecutive_seek_timeouts, consecutive_shot_timeouts
+            now_m = time.monotonic()
+            if reopen_page is None:
+                return
+            if not force and (frames_since_reopen < 100 or now_m - last_reopen_mono < PAGE_REOPEN_INTERVAL_S):
+                return
+            if force and now_m - last_reopen_mono < 120:
+                return  # 紧急更换至少间隔 2 分钟，避免重开风暴
+            try:
+                new_browser, new_page = await asyncio.wait_for(reopen_page(), timeout=180)
+            except Exception:
+                return  # 重开失败：保留旧页面继续，由 seek/截图守卫兜底
+            try:
+                await asyncio.wait_for(
+                    _close_browser_quietly(page.context, page.context.browser), timeout=30
+                )
+            except Exception:
+                pass  # 旧浏览器关闭失败不再阻塞（极少数渲染器完全僵死场景）
+            page = new_page
+            last_jpeg = None  # 新页面首帧必须真实截图
+            frames_since_reopen = 0
+            last_reopen_mono = now_m
+            consecutive_seek_timeouts = 0
+            consecutive_shot_timeouts = 0
         thumb_path = (runtime_state or {}).get('thumbnail_path')
         thumb_interval_frames = max(1, frame_count // 20)  # 每 ~5% 帧更新一次缩略图
         thumb_min_interval = 8.0  # 且至少间隔 8s，避免短视频缩略图刷屏
@@ -392,6 +428,8 @@ async def _capture_frame_mode(
                 consecutive_seek_timeouts += 1
                 if consecutive_seek_timeouts >= 5:
                     raise RuntimeError("导出页面连续 5 帧无响应（seek 超时），疑似页面挂死")
+                if consecutive_seek_timeouts >= 2:
+                    await _maybe_reopen_page(True)
                 skipped = True
             if skipped and last_jpeg is not None:
                 jpeg = last_jpeg
@@ -407,6 +445,8 @@ async def _capture_frame_mode(
                     consecutive_shot_timeouts += 1
                     if last_jpeg is None or consecutive_shot_timeouts >= 5:
                         raise RuntimeError("帧截图连续超时（页面疑似挂死），已中止避免产出重复画面")
+                    if consecutive_shot_timeouts >= 2:
+                        await _maybe_reopen_page(True)
                     reused = True
                 if not reused:
                     # 高德 JSAPI 降级 DomRender（headless）时 track-up 旋转无效：页面按
@@ -468,6 +508,13 @@ async def _capture_frame_mode(
             if progress_callback:
                 await progress_callback(10.0 + 80.0 * (i + 1) / frame_count)
 
+            # 定期更换渲染页面，避免渲染进程长时间运行逐渐劣化挂死
+            frames_since_reopen += 1
+            if reopen_page is not None and (
+                now_mono - last_reopen_mono >= PAGE_REOPEN_INTERVAL_S and frames_since_reopen >= 100
+            ):
+                await _maybe_reopen_page(False)
+
         if progress_callback:
             await progress_callback(92.0)
 
@@ -522,6 +569,7 @@ async def _capture_screencast_mode(
     progress_callback: Callable[[float], None],
     cancel_check: Optional[Callable[[], bool]] = None,
     runtime_state: Optional[dict] = None,
+    reopen_page: Optional[Callable] = None,
 ) -> None:
     """
     流式录制：页面实时播放，CDP screencast JPEG 帧直通 ffmpeg stdin
@@ -752,6 +800,12 @@ async def _capture_impl(
         browser, context, page = await _open_export_page(
             p, track_id, width, height, token, request
         )
+
+        async def reopen_page():
+            """更换全新浏览器实例（渲染进程劣化恢复通道，见 _capture_frame_mode）"""
+            nb, nc, np_ = await _open_export_page(p, track_id, width, height, token, request)
+            return nb, np_
+
         try:
             if progress_callback:
                 await progress_callback(5.0)
@@ -767,6 +821,7 @@ async def _capture_impl(
                         page, track_id, duration_ms, request,
                         final_path, progress_callback, cancel_check,
                         runtime_state=runtime_state,
+                        reopen_page=reopen_page,
                     )
                 else:
                     # Leaflet 长输出（数小时）：CDP screencast 流式录制，耗时 ≈ 输出时长
