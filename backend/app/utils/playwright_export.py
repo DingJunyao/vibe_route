@@ -239,9 +239,6 @@ async def _open_export_page(
         args=[
             '--enable-webgl',
             '--ignore-gpu-blocklist',
-            '--enable-unsafe-swiftshader',
-            '--use-gl=angle',
-            '--use-angle=swiftshader',
         ],
     )
     context = await browser.new_context(
@@ -866,10 +863,11 @@ async def _capture_impl(
                 # 一律逐帧：流式模式的连续播放会让 SDK 矢量标注管线持续退化（POI 消失），
                 # 逐帧每帧之间地图停稳、标注恢复后再截图。逐帧 JPEG 直通 ffmpeg，
                 # 不落盘中间帧，长输出（数万帧）也不会堆积临时文件
-                # 2026-11-29 回退录制方法：headless 下高德 JSAPI 2.0 降级 DomRender，
-                # 逐帧模式画质与传统瓦片无异且 3-4s/帧性能无法接受——恢复流式录制
-                # （页面实时播放 + CDP 截屏，耗时 ≈ 输出时长）。逐帧代码保留备用。
-                use_frame_mode = False
+                # 2026-11-29 实测决策：viewMode 回退 2D 后逐帧实测 818ms/帧（3D+SwiftShader
+                # 时代 3400ms，提速 4 倍），且 2D 文字标注渲染正常——恢复逐帧录制
+                # （每帧间地图停稳，标注管线恢复后再截图，全程 POI 齐全、30fps 流畅）。
+                # 78min 轨迹 @8x ≈ 4h（原 3D 时代 16h+）。流式+微步进代码保留备用。
+                use_frame_mode = request.engine != 'leaflet' or frame_count <= FRAME_MODE_MAX_FRAMES
                 if use_frame_mode:
                     await _capture_frame_mode(
                         page, track_id, duration_ms, request,

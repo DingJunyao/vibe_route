@@ -567,3 +567,12 @@
 - **2026-11-29 补充：POI 退化根治（SDK 流式微步进）**——SDK 引擎的流式录制不再让页面连续播放，后端每 0.2s 做一次离散 seek（`__seekExportPosition`）：相机在跳变间短暂停稳触发 moveend、标注管线持续重排，POI 不再退化；高倍速下与连续快放视觉无差，低倍速有步进感。完成判定改由后端按挂钟时间计算（页面 isPlaying=false 不自行推进）；screencast 在微步进下 everyNthFrame=1（每次跳变都成帧）。本地实测 track 109 全程 @24×：输出 3min15s（与计算值 194.5s 一致）1080p 25fps 5.5Mbps，录制前期/后期抽帧渲染质量一致无退化
 - **已知边界**：换页瞬间瓦片从零加载，紧随其后的 1-2 帧可能有瓦片未载全（waitForRenderIdle 的 maxMs 兜底会把等待压在 2.5s 内）；流式模式（Leaflet 长导出）无此劣化路径，未启用换页
 - **重要更正（对照探针实测）**：微步进输出的「无退化」结论不成立——headless chromium（SwiftShader）中 AMap JSAPI 矢量渲染**只画几何、全部文字标注（POI/路名）缺失**，且交互页同样如此（非录制独有、也非「随时间退化」，是一开始就没有）。渲染出文字的两条路：① 真实 GPU 非 headless 环境（交互页正常）；② Leaflet 引擎 + 高德标注瓦片（webrd style=8，标注烘焙在瓦片里，永不退化）。**录制（headless）请使用 Leaflet 引擎**：页面上将引擎切到「Leaflet」再发起录屏（偏好持久化，后续导出自动沿用）；微步进机制对 Leaflet 流式不适用也无必要
+
+### 2026-11-29 终版：根因定位与回退（2D + 逐帧，POI 齐全 + 4 倍提速）
+- **根因最终定位**（git 历史对照实测）：11-14 的 0196118 把导出 viewMode 改为 **3D**、7ea1827 又加了 SwiftShader 强制参数——**3D + SwiftShader 下 JSAPI 画布丢失全部文字且几何渲染不全**；历史可用配置是 **viewMode '2D' + ['--enable-webgl','--ignore-gpu-blocklist']**（当时录屏有 POI，所谓「POI 退化」是连续播放下标注消失，其前提是标注本来会渲染）
+- **回退与实测**：
+  - 导出 viewMode 回退 '2D'；chromium 参数回退为 ['--enable-webgl','--ignore-gpu-blocklist']
+  - 2D 下逐帧实测 **818ms/帧**（3D+SwiftShader 时代 3400ms，提速 4 倍；seek 均值 ~470ms + 截图 ~200ms）——78min 轨迹 @8x 从 16h+ 降至 **~4h**
+  - 恢复逐帧录制（撤销 11-29 的 use_frame_mode=False），单帧截图目检 **POI 标注铺满全图**（100+ 标注）、车标朝上、轨迹完整
+  - 标注出现需相机停稳 ~600ms（300ms 只有几何）——逐帧的 waitForIdle 天然满足；流式微步进代码保留备用
+- **姿态**：track-up 在 2D 下由降级路径处理（正北渲染/车标随路径/后端旋转或页面行为），不影响标注

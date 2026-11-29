@@ -951,7 +951,10 @@ async function initMap() {
     AMapInstance = new AMap.Map(mapContainer.value, {
       zoom: 10,
       center: [116.397428, 39.90923],
-      viewMode: isExportMode ? '3D' : '2D',
+      // 2026-11-29 回退：导出曾改 3D 尝试修复 track-up，但 3D 在 headless SwiftShader
+      // 上丢失全部文字标注（POI/路名）且几何渲染不全（11-21/11-23 两次长导出报废的
+      // 真因）。2D 模式文字渲染正常（历史录屏有 POI 的配置）；rotation 由降级检测兜底
+      viewMode: '2D',
       showLabel: true,
       ...(isExportMode
         ? {
