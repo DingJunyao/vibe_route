@@ -570,6 +570,7 @@ async def _capture_screencast_mode(
     cancel_check: Optional[Callable[[], bool]] = None,
     runtime_state: Optional[dict] = None,
     reopen_page: Optional[Callable] = None,
+    micro_seek: bool = False,
 ) -> None:
     """
     流式录制：页面实时播放，CDP screencast JPEG 帧直通 ffmpeg stdin
@@ -631,14 +632,43 @@ async def _capture_screencast_mode(
             'quality': SCREENCAST_JPEG_QUALITY,
             'maxWidth': width,
             'maxHeight': height,
-            'everyNthFrame': 3,  # 头less rAF 约 60fps，降至 ~20fps 降低事件循环与编码压力
+            # 微步进模式每次跳变都是一次内容变化，必须逐帧送（约 5fps）；连续播放
+            # 降至 ~20fps 降低事件循环与编码压力
+            'everyNthFrame': 1 if micro_seek else 3,
         })
 
         if progress_callback:
             await progress_callback(10.0)
 
-        # 触发播放（页面 rAF 驱动；导出模式下推进会被瓦片就绪门控短暂暂停）
-        await page.evaluate("window.__startExportPlayback && window.__startExportPlayback()")
+        # 播放驱动分两种：
+        # - SDK 引擎微步进（micro_seek）：每 0.2s 一次离散 seek——相机在跳变之间短暂
+        #   停稳，moveend 触发标注管线重排，解决连续播放时 POI 标注持续退化的问题
+        #  （高倍速下跳进与连续快放视觉无差；低倍速会有步进感）；页面 isPlaying=false
+        #   不自行推进，完成由后端按挂钟时间判定
+        # - Leaflet 连续播放（rAF 驱动）：栅格瓦片无标注管线，离散跳进反而增加瓦片
+        #   请求抖动
+        seek_stop = asyncio.Event()
+        seeker_task = None
+        if micro_seek:
+            async def _micro_seeker() -> None:
+                base = time.monotonic()
+                while not seek_stop.is_set():
+                    try:
+                        elapsed = time.monotonic() - base
+                        t = min(start_ms + elapsed * 1000.0 * speed, duration_ms)
+                        await asyncio.wait_for(
+                            page.evaluate("(t) => window.__seekExportPosition && window.__seekExportPosition(t)", t),
+                            timeout=5,
+                        )
+                        if t >= duration_ms:
+                            seek_stop.set()
+                            return
+                    except Exception:
+                        pass  # 页面暂忙时跳过本轮，下一轮按挂钟时间补进
+                    await asyncio.sleep(0.2)
+            seeker_task = asyncio.create_task(_micro_seeker())
+        else:
+            await page.evaluate("window.__startExportPlayback && window.__startExportPlayback()")
 
         out_duration_s = (duration_ms - start_ms) / 1000.0 / speed
         timeout_s = out_duration_s * 3 + 300
@@ -658,15 +688,25 @@ async def _capture_screencast_mode(
             if state in ('completed', 'failed'):
                 break
 
-            pct = 0.0
-            try:
-                pct = float(await page.evaluate(
-                    "parseFloat(document.body?.dataset?.exportProgress || '0') || 0"
-                ))
+            if micro_seek:
+                # 微步进模式：进度按挂钟时间换算（页面不自行推进，不会出现 completed）
+                elapsed_now = time.monotonic() - sc_started
+                t_now = min(start_ms + elapsed_now * 1000.0 * speed, duration_ms)
+                pct = (t_now - start_ms) / max(1.0, (duration_ms - start_ms)) * 100.0
                 if progress_callback:
                     await progress_callback(10.0 + pct * 0.8)
-            except Exception:
-                pass  # 页面暂不可读时忽略，下轮再试
+                if t_now >= duration_ms:
+                    break
+            else:
+                pct = 0.0
+                try:
+                    pct = float(await page.evaluate(
+                        "parseFloat(document.body?.dataset?.exportProgress || '0') || 0"
+                    ))
+                    if progress_callback:
+                        await progress_callback(10.0 + pct * 0.8)
+                except Exception:
+                    pass  # 页面暂不可读时忽略，下轮再试
 
             # 预热页跟随：定位到主录制页前方 WARM_LEAD_OUTPUT_S（输出时间）的位置，
             # 该处瓦片提前入缓存；小步寻址避免 Leaflet 中止在途请求。
@@ -701,7 +741,15 @@ async def _capture_screencast_mode(
             poll_i += 1
             await asyncio.sleep(1)
 
-        if state != 'completed':
+        seek_stop.set()
+        if seeker_task is not None:
+            try:
+                await asyncio.wait_for(seeker_task, timeout=10)
+            except Exception:
+                pass
+
+        # 微步进模式由后端按挂钟时间判定完成（页面 isPlaying=false 不会自行到 completed）
+        if state != 'completed' and not micro_seek:
             raise RuntimeError(
                 f"动画导出{'失败' if state == 'failed' else '超时'}（state={state or 'unknown'}）"
             )
@@ -734,6 +782,9 @@ async def _capture_screencast_mode(
             pass
     except BaseException:
         # 取消/异常/超时：终止 ffmpeg 并清理管道，防止残留进程
+        seek_stop.set()
+        if seeker_task is not None:
+            seeker_task.cancel()
         try:
             if stop_frame_pump is not None:
                 stop_frame_pump()
@@ -827,11 +878,13 @@ async def _capture_impl(
                         reopen_page=reopen_page,
                     )
                 else:
-                    # Leaflet 长输出（数小时）：CDP screencast 流式录制，耗时 ≈ 输出时长
+                    # 流式录制，耗时 ≈ 输出时长；SDK 引擎用微步进驱动（离散 seek 保持
+                    # 标注管线刷新，解决 POI 退化），Leaflet 保持连续播放
                     await _capture_screencast_mode(
                         context, page, track_id, duration_ms, request,
                         final_path, width, height, progress_callback, cancel_check,
                         runtime_state=runtime_state,
+                        micro_seek=(request.engine != 'leaflet'),
                     )
             except BaseException as e:
                 # 失败/取消不留下残缺的输出文件
