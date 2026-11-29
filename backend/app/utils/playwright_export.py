@@ -815,7 +815,10 @@ async def _capture_impl(
                 # 一律逐帧：流式模式的连续播放会让 SDK 矢量标注管线持续退化（POI 消失），
                 # 逐帧每帧之间地图停稳、标注恢复后再截图。逐帧 JPEG 直通 ffmpeg，
                 # 不落盘中间帧，长输出（数万帧）也不会堆积临时文件
-                use_frame_mode = request.engine != 'leaflet' or frame_count <= FRAME_MODE_MAX_FRAMES
+                # 2026-11-29 回退录制方法：headless 下高德 JSAPI 2.0 降级 DomRender，
+                # 逐帧模式画质与传统瓦片无异且 3-4s/帧性能无法接受——恢复流式录制
+                # （页面实时播放 + CDP 截屏，耗时 ≈ 输出时长）。逐帧代码保留备用。
+                use_frame_mode = False
                 if use_frame_mode:
                     await _capture_frame_mode(
                         page, track_id, duration_ms, request,
